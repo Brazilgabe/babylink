@@ -1,0 +1,19 @@
+{
+  "name": "babylink-signaling-server",
+  "version": "1.0.0",
+  "description": "WebRTC signaling server for BabyLink app",
+  "main": "signaling_server.js",
+  "scripts": {
+    "start": "node signaling_server.js",
+    "dev": "nodemon signaling_server.js"
+  },
+  "dependencies": {
+    "ws": "^8.14.2"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.1"
+  },
+  "keywords": ["webrtc", "signaling", "video", "flutter"],
+  "author": "BabyLink Team",
+  "license": "MIT"
+}
