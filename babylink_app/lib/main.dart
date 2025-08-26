@@ -4,6 +4,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:io';
+import 'dart:io' show WebSocket, WebSocketState;
 
 void main() => runApp(BabyLinkApp());
 
@@ -362,7 +363,7 @@ class _StreamingScreenState extends State<StreamingScreen> {
 
       // Handle ICE candidates
       _peerConnection?.onIceCandidate = (candidate) {
-        if (_signalingSocket?.readyState == WebSocket.OPEN) {
+        if (_signalingSocket?.readyState == WebSocketState.open) {
           _signalingSocket!.add(jsonEncode({
             'type': 'ice_candidate',
             'candidate': candidate.toMap(),
