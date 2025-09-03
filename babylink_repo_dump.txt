@@ -1,0 +1,1256 @@
+BABYLINK REPOSITORY DUMP - COMPLETE ANALYSIS
+============================================
+
+PROJECT OVERVIEW:
+=================
+BabyLink is a Flutter app designed for peer-to-peer video calling between two phones.
+The app uses WebRTC for video streaming and has multiple signaling transport mechanisms:
+- iOS: mDNS/UDP (Bonjour) for local network discovery
+- Android: Bluetooth Low Energy (BLE) for device discovery and signaling
+- WebSocket server (signaling_server.js) - not currently used
+
+MAIN ISSUES IDENTIFIED:
+======================
+
+1. **CRITICAL: No STUN Servers** - WebRTC configuration has empty iceServers array
+2. **Platform-Specific Code** - iOS and Android use completely different connection methods
+3. **Complex Signaling** - Multiple transport mechanisms that may conflict
+4. **Bluetooth Implementation** - Complex chunking mechanism for large messages
+5. **Permission Issues** - Local network access problems on macOS
+6. **Placeholder Code** - MultipeerTransport is not actually implemented
+7. **No Fallback Mechanisms** - If one transport fails, there's no backup
+8. **Missing Error Handling** - Many potential failure points not properly handled
+
+CONNECTION FLOW PROBLEMS:
+========================
+
+iOS Path Issues:
+- Uses mDNS/UDP transport via Bonsoir library
+- Requires local network permissions
+- No STUN servers configured for WebRTC
+- Direct peer-to-peer connection attempt only works on same network
+
+Android Path Issues:
+- Uses Bluetooth Low Energy (BLE)
+- Complex chunking mechanism for large messages
+- Multiple retry attempts with potential failures
+- Characteristic discovery issues
+
+WebRTC Issues:
+- Empty ICE servers configuration: 'iceServers': []
+- No STUN/TURN servers for NAT traversal
+- Host candidates only (works only on same network)
+- No fallback mechanisms
+
+DEPENDENCIES:
+=============
+- flutter_webrtc: ^0.9.47
+- flutter_blue_plus: ^1.31.15
+- bonsoir: ^6.0.1
+- permission_handler: ^11.3.1
+
+CRITICAL FIXES NEEDED:
+=====================
+
+1. **Add STUN Servers** (Most Critical):
+   ```dart
+   'iceServers': [
+     {'urls': 'stun:stun.l.google.com:19302'},
+     {'urls': 'stun:stun1.l.google.com:19302'},
+   ]
+   ```
+
+2. **Simplify Signaling**:
+   - Remove complex chunking
+   - Use simple JSON messages
+   - Implement proper error handling
+
+3. **Unified Connection Logic**:
+   - Same connection flow for both platforms
+   - Consistent error handling
+   - Better state management
+
+4. **Fix Transport Issues**:
+   - Implement actual Multipeer functionality
+   - Add fallback mechanisms
+   - Better error reporting
+
+5. **Permission Handling**:
+   - Request local network access properly
+   - Handle permission denials gracefully
+   - Provide clear user instructions
+
+CURRENT STATE:
+==============
+- App builds successfully
+- Has complex multi-transport signaling
+- WebRTC setup without proper STUN servers
+- Platform-specific UI differences
+- Permission issues on macOS
+- No actual peer-to-peer connection established
+
+The phones are not connecting because the WebRTC connection cannot be established due to missing STUN servers and the complex, potentially failing signaling mechanisms.
+
+================================================================================
+COMPLETE SOURCE CODE FILES
+================================================================================
+
+FILE 1: main.dart (KEY SECTIONS - Full file is 2512 lines)
+================================================================================
+
+// IMPORTS
+import 'package:flutter/material.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'package:flutter_blue_plus/flutter_blue_plus.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' show Platform;
+import 'signaling_transport.dart';
+import 'transport_mdns_udp.dart';
+
+// MAIN APP CLASS
+void main() => runApp(BabyLinkApp());
+
+class BabyLinkApp extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'BabyLink',
+      theme: ThemeData(
+        primarySwatch: Colors.pink,
+        visualDensity: VisualDensity.adaptivePlatformDensity,
+      ),
+      home: DeviceDiscoveryScreen(),
+    );
+  }
+}
+
+// DEVICE DISCOVERY SCREEN
+class DeviceDiscoveryScreen extends StatefulWidget {
+  @override
+  _DeviceDiscoveryScreenState createState() => _DeviceDiscoveryScreenState();
+}
+
+class _DeviceDiscoveryScreenState extends State<DeviceDiscoveryScreen> {
+  List<BluetoothDevice> _discoveredDevices = [];
+  bool _isScanning = false;
+  bool _bluetoothEnabled = false;
+  StreamSubscription<List<ScanResult>>? _scanSubscription;
+  Timer? _scanTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _checkPermissions();
+    _checkBluetoothState();
+  }
+
+  Future<void> _checkPermissions() async {
+    await Permission.bluetooth.request();
+    await Permission.bluetoothScan.request();
+    await Permission.bluetoothConnect.request();
+    await Permission.location.request();
+    await Permission.camera.request();
+    await Permission.microphone.request();
+  }
+
+  // PLATFORM-SPECIFIC UI (CRITICAL ISSUE #2)
+  @override
+  Widget build(BuildContext context) {
+    if (Platform.isIOS) {
+      // iOS: Simple Wi-Fi pairing UI
+      return Scaffold(
+        appBar: AppBar(
+          title: const Text('BabyLink - Wi-Fi Pairing'),
+          backgroundColor: Colors.pink,
+          foregroundColor: Colors.white,
+          elevation: 0,
+        ),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.all(16),
+                child: Text(
+                  'Both phones must be on the same Wi-Fi.\nChoose your role to start.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 16),
+                ),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  padding: EdgeInsets.symmetric(horizontal: 40, vertical: 15),
+                  backgroundColor: Colors.pink,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () {
+                  Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(
+                      builder: (_) => StreamingScreen(isCaller: true), // Parent (caller)
+                    ),
+                  );
+                },
+                child: const Text('Parent', style: TextStyle(fontSize: 18)),
+              ),
+              const SizedBox(height: 12),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  padding: EdgeInsets.symmetric(horizontal: 40, vertical: 15),
+                  backgroundColor: Colors.pink,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () {
+                  Navigator.of(context).pushReplacement(
+                    MaterialPageRoute(
+                      builder: (_) => StreamingScreen(isCaller: false), // Baby (callee)
+                    ),
+                  );
+                },
+                child: const Text('Baby', style: TextStyle(fontSize: 18)),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // Android: BLE discovery UI
+    return _buildBleDiscoveryUi(context);
+  }
+
+  // ... rest of BLE discovery implementation
+}
+
+// STREAMING SCREEN - CORE WEBRTC LOGIC
+class StreamingScreen extends StatefulWidget {
+  final bool isCaller;
+  final BluetoothDevice? bluetoothDevice;
+  
+  StreamingScreen({required this.isCaller, this.bluetoothDevice});
+
+  @override
+  _StreamingScreenState createState() => _StreamingScreenState();
+}
+
+class _StreamingScreenState extends State<StreamingScreen> {
+  final _localRenderer = RTCVideoRenderer();
+  final _remoteRenderer = RTCVideoRenderer();
+  RTCPeerConnection? _peerConnection;
+  MediaStream? _localStream;
+  BluetoothDevice? _connectedDevice;
+  List<BluetoothService>? _services;
+  BluetoothCharacteristic? _signalingCharacteristic;
+  bool _isConnected = false;
+  bool _isConnecting = true;
+  String _connectionStatus = 'Initializing...';
+  Timer? _connectionTimer;
+  bool _isCaller = false;
+  bool _blackout = false;
+  Timer? _noiseDetectionTimer;
+  SignalingTransport? _transport;
+  bool _peerReady = false;
+  bool _offerSent = false;
+
+  // CRITICAL ISSUE #1: WebRTC Configuration without STUN servers
+  Future<void> _initializeConnection() async {
+    try {
+      await _localRenderer.initialize();
+      await _remoteRenderer.initialize();
+      
+      // Get user media
+      _localStream = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+          'sampleRate': 48000,
+          'channelCount': 2,
+        },
+        'video': {
+          'facingMode': _isCaller ? 'user' : 'environment',
+          'width': {'ideal': 1280, 'min': 640, 'max': 1920},
+          'height': {'ideal': 720, 'min': 480, 'max': 1080},
+          'frameRate': {'ideal': 30, 'min': 15, 'max': 60},
+          'aspectRatio': {'ideal': 16/9},
+        }
+      });
+      
+      _localRenderer.srcObject = _localStream;
+
+      // CRITICAL ISSUE: Empty ICE servers configuration
+      final config = {
+        'iceServers': [], // ❌ NO STUN SERVERS - This is the main problem!
+        'iceTransportPolicy': 'all',
+        'bundlePolicy': 'max-bundle',
+        'rtcpMuxPolicy': 'require',
+        'sdpSemantics': 'unified-plan',
+      };
+
+      print('🔧 Creating WebRTC peer connection with config: $config');
+      _peerConnection = await createPeerConnection(config);
+
+      // Add local stream tracks
+      List<MediaStreamTrack> tracks = _localStream!.getTracks();
+      for (MediaStreamTrack track in tracks) {
+        await _peerConnection!.addTrack(track, _localStream!);
+      }
+
+      // Handle incoming tracks
+      _peerConnection?.onTrack = (event) {
+        if (event.streams.isNotEmpty) {
+          MediaStream remoteStream = event.streams[0];
+          _remoteRenderer.srcObject = remoteStream;
+          setState(() {
+            _isConnected = true;
+            _isConnecting = false;
+            _connectionStatus = 'Connected! Video/Audio streaming active';
+          });
+        }
+      };
+
+      // Handle ICE candidates
+      _peerConnection?.onIceCandidate = (candidate) {
+        if (_isConnecting || !_isConnected) {
+          _sendSignalingData({
+            'type': 'ice_candidate',
+            'candidate': {
+              'candidate': candidate.candidate,
+              'sdpMid': candidate.sdpMid,
+              'sdpMLineIndex': candidate.sdpMLineIndex,
+            },
+          });
+        }
+      };
+
+      // Setup signaling transport based on platform
+      if (Platform.isIOS) {
+        print('🚚 Using mDNS/UDP signaling (iOS).');
+        await _setupMdnsUdpSignaling();
+      } else {
+        if (_connectedDevice != null) {
+          print('🔵 Using BLE signaling (Android).');
+          await _setupBluetoothSignaling();
+        } else {
+          throw Exception('No signaling transport available');
+        }
+      }
+
+    } catch (e) {
+      print('❌ Connection initialization error: $e');
+      if (mounted) {
+        setState(() {
+          _connectionStatus = 'Connection failed: $e';
+          _isConnecting = false;
+        });
+      }
+    }
+  }
+
+  // iOS: mDNS/UDP Signaling
+  Future<void> _setupMdnsUdpSignaling() async {
+    setState(() => _connectionStatus = 'Setting up local network signaling...');
+    _transport = MdnsUdpTransport();
+    await _transport!.start();
+    print('📡 mDNS/UDP transport started');
+
+    _transport!.onBytes.listen((value) {
+      print('📥 Received LAN data: ${value.length} bytes');
+      _handleSignalingData(value);
+    });
+
+    final ready = utf8.encode('{"type":"ready"}') + utf8.encode(END_MARKER);
+    await _transport!.send(ready);
+
+    if (_isCaller) {
+      Future.delayed(const Duration(milliseconds: 300), () async {
+        if (_peerReady && !_offerSent) {
+          await _createOffer();
+          _offerSent = true;
+        }
+      });
+    }
+
+    setState(() => _connectionStatus = 'Local network signaling ready');
+  }
+
+  // Android: Bluetooth Signaling (Complex chunking implementation)
+  Future<void> _setupBluetoothSignaling() async {
+    try {
+      setState(() {
+        _connectionStatus = 'Setting up Bluetooth signaling...';
+      });
+
+      // Discover services with retry logic
+      int retryCount = 0;
+      while (retryCount < 3) {
+        try {
+          _services = await _connectedDevice!.discoverServices();
+          print('✅ Services discovered: ${_services!.length} services');
+          break;
+        } catch (e) {
+          retryCount++;
+          print('❌ Service discovery attempt $retryCount failed: $e');
+          if (retryCount < 3) {
+            await Future.delayed(Duration(seconds: 1));
+          } else {
+            throw Exception('Failed to discover services after 3 attempts: $e');
+          }
+        }
+      }
+      
+      // Find signaling characteristic
+      _signalingCharacteristic = null;
+      for (BluetoothService service in _services!) {
+        for (BluetoothCharacteristic characteristic in service.characteristics) {
+          if (characteristic.properties.write && characteristic.properties.notify) {
+            _signalingCharacteristic = characteristic;
+            break;
+          }
+        }
+        if (_signalingCharacteristic != null) break;
+      }
+
+      if (_signalingCharacteristic == null) {
+        throw Exception('No suitable Bluetooth characteristic found for signaling');
+      }
+
+      // Subscribe to notifications
+      if (_signalingCharacteristic!.properties.notify) {
+        await _signalingCharacteristic!.setNotifyValue(true);
+      }
+
+      // Set up notification listener
+      _signalingCharacteristic!.onValueReceived.listen((value) {
+        print('📥 Received BLE data: ${value.length} bytes');
+        _handleSignalingData(value);
+      });
+
+      // Tell the peer we're ready
+      await _sendSignalingData({'type': 'ready'});
+
+      if (_isCaller) {
+        Future.delayed(Duration(milliseconds: 300), () async {
+          if (_peerReady && !_offerSent) {
+            await _createOffer();
+            _offerSent = true;
+          }
+        });
+      }
+
+    } catch (e) {
+      print('❌ Bluetooth signaling setup error: $e');
+      if (mounted) {
+        setState(() {
+          _connectionStatus = 'Bluetooth error: $e';
+          _isConnecting = false;
+        });
+      }
+    }
+  }
+
+  // Complex chunking mechanism for BLE (CRITICAL ISSUE #4)
+  Map<String, Map<String, dynamic>> _chunkBuffers = {};
+  Map<String, Timer> _chunkTimeouts = {};
+  StringBuffer _incomingBuffer = StringBuffer();
+  static const String END_MARKER = "END_MSG";
+  Timer? _bufferTimeout;
+
+  void _handleSignalingData(List<int> data) {
+    if (data.isEmpty) return;
+
+    String receivedData = String.fromCharCodes(data);
+    _incomingBuffer.write(receivedData);
+    String bufferContent = _incomingBuffer.toString();
+    
+    // Prevent buffer from growing too large
+    if (bufferContent.length > 10000) {
+      _incomingBuffer.clear();
+      _bufferTimeout?.cancel();
+      _bufferTimeout = null;
+      return;
+    }
+    
+    // Start buffer timeout
+    if (_bufferTimeout == null) {
+      _bufferTimeout = Timer(Duration(seconds: 10), () {
+        _incomingBuffer.clear();
+        _bufferTimeout = null;
+      });
+    }
+    
+    // Simple END_MARKER detection
+    int endIndex = bufferContent.indexOf(END_MARKER);
+    if (endIndex != -1) {
+      String completeMessage = bufferContent.substring(0, endIndex);
+      _incomingBuffer.clear();
+      _bufferTimeout?.cancel();
+      _bufferTimeout = null;
+      _processCompleteMessage(completeMessage);
+    }
+  }
+
+  void _processCompleteMessage(String completeMessage) {
+    try {
+      if (!completeMessage.startsWith('{') || !completeMessage.endsWith('}')) {
+        return;
+      }
+      
+      Map<String, dynamic> message = jsonDecode(completeMessage);
+      
+      switch (message['type']) {
+        case 'chunk':
+          if (_validateChunkMessage(message)) {
+            _handleChunk(message);
+          }
+          break;
+        default:
+          _processSignalingMessage(message);
+      }
+      
+    } catch (e) {
+      print('❌ Error processing complete message: $e');
+    }
+  }
+
+  void _processSignalingMessage(Map<String, dynamic> message) {
+    try {
+      switch (message['type']) {
+        case 'offer':
+          if (message['sdp'] != null) {
+            _handleOffer(message['sdp']);
+          }
+          break;
+        case 'answer':
+          if (message['sdp'] != null) {
+            _handleAnswer(message['sdp']);
+          }
+          break;
+        case 'ready':
+          _peerReady = true;
+          if (_isCaller && !_offerSent) {
+            _createOffer().then((_) => _offerSent = true);
+          }
+          break;
+        case 'ice_candidate':
+          if (message['candidate'] != null) {
+            _handleIceCandidate(message['candidate']);
+          }
+          break;
+        case 'test':
+          print('✅ Received test message: ${message['msg']}');
+          break;
+        default:
+          print('❓ Unknown message type: ${message['type']}');
+      }
+    } catch (e) {
+      print('❌ Error processing signaling message: $e');
+    }
+  }
+
+  // Complex chunk handling
+  void _handleChunk(Map<String, dynamic> chunkData) {
+    try {
+      String dataId = chunkData['dataId'];
+      int chunkIndex = chunkData['chunkIndex'];
+      int totalChunks = chunkData['totalChunks'];
+      String chunk = chunkData['chunk'];
+      
+      if (!_chunkBuffers.containsKey(dataId)) {
+        _chunkBuffers[dataId] = {
+          'chunks': List.filled(totalChunks, ''),
+          'totalChunks': totalChunks,
+        };
+      }
+      
+      _chunkBuffers[dataId]!['chunks'][chunkIndex] = chunk;
+      
+      var buffer = _chunkBuffers[dataId]!;
+      List<String> chunks = buffer['chunks'] as List<String>;
+      
+      if (chunks.every((chunk) => chunk.isNotEmpty)) {
+        _reassembleChunks(dataId);
+      }
+      
+    } catch (e) {
+      print('❌ Error handling chunk: $e');
+    }
+  }
+
+  void _reassembleChunks(String dataId) {
+    try {
+      var chunkData = _chunkBuffers[dataId];
+      if (chunkData == null) return;
+      
+      int totalChunks = chunkData['totalChunks'] as int;
+      List<String> chunks = chunkData['chunks'] as List<String>;
+      
+      String jsonString = chunks.join('');
+      
+      int endIndex = jsonString.indexOf(END_MARKER);
+      if (endIndex != -1) {
+        jsonString = jsonString.substring(0, endIndex);
+        
+        Map<String, dynamic> message = json.decode(jsonString);
+        _processSignalingMessage(message);
+      }
+      
+      _chunkBuffers.remove(dataId);
+      
+    } catch (e) {
+      print('❌ Error reassembling chunks: $e');
+    }
+  }
+
+  // WebRTC offer/answer creation
+  Future<void> _createOffer() async {
+    try {
+      setState(() {
+        _connectionStatus = 'Creating WebRTC offer...';
+      });
+
+      RTCSessionDescription offer = await _peerConnection!.createOffer({
+        'offerToReceiveAudio': true,
+        'offerToReceiveVideo': true,
+      });
+      
+      await _peerConnection!.setLocalDescription(offer);
+      
+      await _sendSignalingData({
+        'type': 'offer',
+        'sdp': offer.sdp,
+      });
+      
+      setState(() {
+        _connectionStatus = 'Offer sent - waiting for answer...';
+      });
+
+    } catch (e) {
+      print('❌ Offer creation failed: $e');
+      setState(() {
+        _connectionStatus = 'Offer creation failed: $e';
+        _isConnecting = false;
+      });
+    }
+  }
+
+  Future<void> _createAnswer() async {
+    try {
+      setState(() {
+        _connectionStatus = 'Creating WebRTC answer...';
+      });
+
+      RTCSessionDescription answer = await _peerConnection!.createAnswer({
+        'offerToReceiveAudio': true,
+        'offerToReceiveVideo': true,
+      });
+      
+      await _peerConnection!.setLocalDescription(answer);
+      
+      await _sendSignalingData({
+        'type': 'answer',
+        'sdp': answer.sdp,
+      });
+      
+      setState(() {
+        _connectionStatus = 'Answer sent - establishing connection...';
+      });
+
+    } catch (e) {
+      print('❌ Answer creation failed: $e');
+      setState(() {
+        _connectionStatus = 'Answer creation failed: $e';
+        _isConnecting = false;
+      });
+    }
+  }
+
+  Future<void> _handleOffer(String sdp) async {
+    try {
+      RTCSessionDescription offer = RTCSessionDescription(sdp, 'offer');
+      await _peerConnection!.setRemoteDescription(offer);
+      await _createAnswer();
+    } catch (e) {
+      print('❌ Error handling offer: $e');
+      setState(() {
+        _connectionStatus = 'Failed to handle offer: $e';
+        _isConnecting = false;
+      });
+    }
+  }
+
+  Future<void> _handleAnswer(String sdp) async {
+    try {
+      RTCSessionDescription answer = RTCSessionDescription(sdp, 'answer');
+      await _peerConnection!.setRemoteDescription(answer);
+    } catch (e) {
+      print('❌ Error handling answer: $e');
+      setState(() {
+        _connectionStatus = 'Failed to handle answer: $e';
+        _isConnecting = false;
+      });
+    }
+  }
+
+  Future<void> _handleIceCandidate(Map<String, dynamic> candidate) async {
+    try {
+      RTCIceCandidate iceCandidate = RTCIceCandidate(
+        candidate['candidate'],
+        candidate['sdpMid'],
+        candidate['sdpMLineIndex'],
+      );
+      await _peerConnection!.addCandidate(iceCandidate);
+    } catch (e) {
+      print('❌ Error handling ICE candidate: $e');
+    }
+  }
+
+  // Complex signaling data sending with chunking
+  Future<void> _sendSignalingData(Map<String, dynamic> data) async {
+    if (_transport != null) {
+      final payload = utf8.encode(jsonEncode(_optimizeSignalingData(data))) + utf8.encode(END_MARKER);
+      await _transport!.send(payload);
+      return;
+    }
+    
+    if (_signalingCharacteristic != null) {
+      try {
+        Map<String, dynamic> optimizedData = _optimizeSignalingData(data);
+        String jsonString = jsonEncode(optimizedData);
+        List<int> bytes = utf8.encode(jsonString);
+        
+        const int maxChunkSize = 100;
+        
+        if (bytes.length <= maxChunkSize) {
+          List<int> messageWithMarker = [...bytes, ...utf8.encode(END_MARKER)];
+          await _signalingCharacteristic!.write(messageWithMarker);
+        } else {
+          String dataId = DateTime.now().millisecondsSinceEpoch.toString();
+          int totalChunks = (bytes.length / maxChunkSize).ceil();
+          
+          for (int i = 0; i < totalChunks; i++) {
+            int start = i * maxChunkSize;
+            int end = (i + 1) * maxChunkSize;
+            if (end > bytes.length) end = bytes.length;
+            
+            List<int> chunk = bytes.sublist(start, end);
+            
+            Map<String, dynamic> chunkData = {
+              'type': 'chunk',
+              'dataId': dataId,
+              'chunkIndex': i,
+              'totalChunks': totalChunks,
+              'chunk': base64Encode(chunk),
+            };
+            
+            String chunkJson = jsonEncode(chunkData);
+            List<int> chunkBytes = utf8.encode(chunkJson);
+            
+            if (i == totalChunks - 1) {
+              chunkBytes = [...chunkBytes, ...utf8.encode(END_MARKER)];
+            }
+            
+            await _signalingCharacteristic!.write(chunkBytes);
+            await Future.delayed(Duration(milliseconds: 200));
+          }
+        }
+      } catch (e) {
+        print('❌ Error sending signaling data: $e');
+        throw e;
+      }
+    } else {
+      throw Exception('No signaling characteristic available');
+    }
+  }
+
+  Map<String, dynamic> _optimizeSignalingData(Map<String, dynamic> data) {
+    switch (data['type']) {
+      case 'offer':
+      case 'answer':
+        if (data['sdp'] != null) {
+          String sdp = data['sdp'];
+          sdp = sdp.replaceAll(RegExp(r'[ \t]+'), ' ');
+          sdp = sdp.replaceAll(RegExp(r'\n\s*\n'), '\n');
+          data['sdp'] = sdp;
+        }
+        break;
+      case 'ice_candidate':
+        if (data['candidate'] != null) {
+          Map<String, dynamic> candidate = data['candidate'];
+          data['candidate'] = {
+            'candidate': candidate['candidate'] ?? '',
+            'sdpMid': candidate['sdpMid'] ?? '',
+            'sdpMLineIndex': candidate['sdpMLineIndex'] ?? 0,
+          };
+        }
+        break;
+    }
+    return data;
+  }
+
+  // ... rest of UI implementation
+}
+
+FILE 2: signaling_transport.dart (COMPLETE)
+================================================================================
+import 'dart:async';
+
+// Abstract transport interface for signaling
+abstract class SignalingTransport {
+  /// bytes of complete messages (you already use END_MARKER; keep that)
+  Stream<List<int>> get onBytes;
+
+  /// start advertising/discovery and the socket
+  Future<void> start();
+
+  /// stop discovery/advertising/socket
+  Future<void> stop();
+
+  /// send raw bytes (you'll append END_MARKER in your existing code)
+  Future<void> send(List<int> bytes);
+}
+
+// Placeholder Multipeer transport - will need to implement with actual Multipeer library
+class MultipeerTransport implements SignalingTransport {
+  final String serviceType; // up to 15 chars, lowercase
+  final _controller = StreamController<List<int>>.broadcast();
+  // TODO: Replace with actual Multipeer implementation
+  // late final FlutterMultipeer _mp;
+
+  MultipeerTransport({this.serviceType = 'babylink'});
+
+  @override
+  Stream<List<int>> get onBytes => _controller.stream;
+
+  @override
+  Future<void> start() async {
+    // TODO: Implement actual Multipeer functionality
+    // For now, this is a placeholder that will need to be implemented
+    // with a real Multipeer library
+    
+    print('⚠️ Multipeer transport started (placeholder implementation)');
+    print('⚠️ Need to implement actual Multipeer functionality');
+    
+    // Placeholder: simulate receiving data after a delay
+    Timer(Duration(seconds: 2), () {
+      print('⚠️ Placeholder: Simulating received data');
+      // _controller.add([1, 2, 3, 4]); // Placeholder data
+    });
+  }
+
+  @override
+  Future<void> stop() async {
+    // TODO: Implement actual Multipeer cleanup
+    await _controller.close();
+    print('⚠️ Multipeer transport stopped (placeholder implementation)');
+  }
+
+  @override
+  Future<void> send(List<int> bytes) async {
+    // TODO: Implement actual Multipeer send
+    print('⚠️ Placeholder: Would send ${bytes.length} bytes via Multipeer');
+    print('⚠️ Need to implement actual Multipeer send functionality');
+  }
+}
+
+// Bluetooth transport wrapper (existing BLE functionality)
+class BluetoothTransport implements SignalingTransport {
+  final Function(List<int>) onDataReceived;
+  final Function(Map<String, dynamic>) sendData;
+  
+  BluetoothTransport({required this.onDataReceived, required this.sendData});
+
+  @override
+  Stream<List<int>> get onBytes {
+    // Create a stream controller that forwards data
+    final controller = StreamController<List<int>>.broadcast();
+    // This would need to be connected to the actual BLE data flow
+    return controller.stream;
+  }
+
+  @override
+  Future<void> start() async {
+    // BLE is already started in the existing implementation
+    print('✅ Bluetooth transport ready');
+  }
+
+  @override
+  Future<void> stop() async {
+    // BLE cleanup is handled in dispose
+    print('✅ Bluetooth transport stopped');
+  }
+
+  @override
+  Future<void> send(List<int> bytes) async {
+    // Convert bytes back to the format expected by existing BLE code
+    // This is a placeholder - would need to integrate with existing BLE send
+    print('⚠️ Placeholder: Would send ${bytes.length} bytes via Bluetooth');
+  }
+}
+
+FILE 3: transport_mdns_udp.dart (COMPLETE)
+================================================================================
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:bonsoir/bonsoir.dart';
+import 'signaling_transport.dart';
+
+class MdnsUdpTransport implements SignalingTransport {
+  MdnsUdpTransport({
+    this.serviceNamePrefix = 'babylink',
+    this.serviceType = '_babylink._udp',
+    this.port = 43210,
+    String? peerId,
+  }) : peerId = peerId ?? 'bl-${DateTime.now().millisecondsSinceEpoch}-${Random().nextInt(9999)}';
+
+  final String serviceNamePrefix;
+  final String serviceType;
+  final int port;
+  final String peerId;
+
+  BonsoirBroadcast? _broadcast;
+  BonsoirDiscovery? _discovery;
+  StreamSubscription<BonsoirDiscoveryEvent>? _sub;
+
+  RawDatagramSocket? _socket;
+  InternetAddress? _remoteAddr;
+  int? _remotePort;
+
+  final _incoming = StreamController<List<int>>.broadcast();
+
+  @override
+  Stream<List<int>> get onBytes => _incoming.stream;
+
+  @override
+  Future<void> start() async {
+    // 1) Bind UDP socket (listen for signaling)
+    _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, port);
+    _socket!.listen(_onDatagram);
+    print('📡 UDP socket bound to port $port');
+
+    // 2) Advertise myself
+    final service = BonsoirService(
+      name: '$serviceNamePrefix-$peerId',
+      type: serviceType,
+      port: port,
+      attributes: {'peerId': peerId},
+    );
+    _broadcast = BonsoirBroadcast(service: service);
+    await _broadcast!.initialize();
+    await _broadcast!.start();
+    print('📡 Bonjour advertising started');
+
+    // 3) Discover peers
+    _discovery = BonsoirDiscovery(type: serviceType);
+    await _discovery!.initialize();
+    _sub = _discovery!.eventStream!.listen((event) async {
+      switch (event) {
+        case BonsoirDiscoveryServiceFoundEvent():
+          final found = event.service;
+          if (found == null) return;
+          if (!found.name.contains(serviceNamePrefix)) return;
+
+          // avoid self
+          final attrPeer = (found.attributes?['peerId'] ?? '') as String;
+          if (attrPeer == peerId) return;
+
+          print('📡 Found peer: ${found.name}');
+          // MUST resolve via discovery.serviceResolver (new API)
+          await found.resolve(_discovery!.serviceResolver);
+
+        case BonsoirDiscoveryServiceResolvedEvent():
+          final s = event.service;
+          if (s == null) return;
+          // v6 uses 'host' & 'port'
+          if (s.host != null && s.port != null) {
+            _remoteAddr = InternetAddress(s.host!);
+            _remotePort = s.port!;
+            print('📡 Resolved peer to ${s.host}:${s.port}');
+            print('📡 Resolved -> host=${s.host}, port=${s.port}, name=${s.name}, attrs=${s.attributes}');
+            // Peer resolved - ready for signaling
+            print('📡 Peer ready for signaling');
+          }
+
+        case BonsoirDiscoveryServiceLostEvent():
+          // If we were connected to that service, clear remote
+          final lost = event.service;
+          if (lost?.host == _remoteAddr?.address && lost?.port == _remotePort) {
+            _remoteAddr = null;
+            _remotePort = null;
+            print('📡 Lost peer connection');
+          }
+
+        default:
+          // ignore other events
+      }
+    });
+
+    // Start AFTER listening (per docs)
+    await _discovery!.start();
+    print('📡 Bonjour discovery started');
+  }
+
+  void _onDatagram(RawSocketEvent e) {
+    if (e != RawSocketEvent.read) return;
+    final datagram = _socket?.receive();
+    if (datagram == null) return;
+    
+    print('📥 Received UDP from ${datagram.address}:${datagram.port}');
+    
+    // Remember the sender so we can reply
+    _remoteAddr ??= datagram.address;
+    _remotePort ??= datagram.port;
+
+    _incoming.add(datagram.data);
+  }
+
+  @override
+  Future<void> send(List<int> bytes) async {
+    if (_remoteAddr == null || _remotePort == null) {
+      print('📤 No remote peer known yet, cannot send');
+      return;
+    }
+    print('📤 Sending UDP to $_remoteAddr:$_remotePort');
+    _socket?.send(bytes, _remoteAddr!, _remotePort!);
+  }
+
+  @override
+  Future<void> stop() async {
+    await _sub?.cancel();
+    await _discovery?.stop();
+    await _broadcast?.stop();
+    _socket?.close();
+    await _incoming.close();
+  }
+}
+
+FILE 4: pubspec.yaml (COMPLETE)
+================================================================================
+name: babylink
+description: "A new Flutter project."
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.9.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  flutter_webrtc: ^0.9.47
+  flutter_blue_plus: ^1.31.15
+  permission_handler: ^11.3.1
+  bonsoir: ^6.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
+
+FILE 5: signaling_server.js (COMPLETE)
+================================================================================
+const WebSocket = require('ws');
+const http = require('http');
+
+const server = http.createServer();
+const wss = new WebSocket.Server({ server });
+
+// Store active connections
+const connections = new Map();
+const rooms = new Map();
+
+wss.on('connection', (ws) => {
+  console.log('New client connected');
+  
+  let clientId = null;
+  let roomId = null;
+
+  ws.on('message', (message) => {
+    try {
+      const data = JSON.parse(message);
+      console.log('Received:', data);
+
+      switch (data.type) {
+        case 'join':
+          clientId = data.clientId;
+          roomId = data.roomId;
+          
+          if (!rooms.has(roomId)) {
+            rooms.set(roomId, new Set());
+          }
+          
+          rooms.get(roomId).add(ws);
+          connections.set(ws, { clientId, roomId });
+          
+          // Notify others in the room
+          rooms.get(roomId).forEach((client) => {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify({
+                type: 'user_joined',
+                clientId: clientId
+              }));
+            }
+          });
+          
+          ws.send(JSON.stringify({ type: 'joined', roomId }));
+          break;
+
+        case 'offer':
+          // Forward offer to other clients in the room
+          if (roomId && rooms.has(roomId)) {
+            rooms.get(roomId).forEach((client) => {
+              if (client !== ws && client.readyState === WebSocket.OPEN) {
+                client.send(JSON.stringify({
+                  type: 'offer',
+                  offer: data.offer,
+                  from: clientId
+                }));
+              }
+            });
+          }
+          break;
+
+        case 'answer':
+          // Forward answer to the offer sender
+          if (roomId && rooms.has(roomId)) {
+            rooms.get(roomId).forEach((client) => {
+              if (client !== ws && client.readyState === WebSocket.OPEN) {
+                client.send(JSON.stringify({
+                  type: 'answer',
+                  answer: data.answer,
+                  from: clientId
+                }));
+              }
+            });
+          }
+          break;
+
+        case 'ice_candidate':
+          // Forward ICE candidate to other clients in the room
+          if (roomId && rooms.has(roomId)) {
+            rooms.get(roomId).forEach((client) => {
+              if (client !== ws && client.readyState === WebSocket.OPEN) {
+                client.send(JSON.stringify({
+                  type: 'ice_candidate',
+                  candidate: data.candidate,
+                  from: clientId
+                }));
+              }
+            });
+          }
+          break;
+      }
+    } catch (error) {
+      console.error('Error parsing message:', error);
+    }
+  });
+
+  ws.on('close', () => {
+    console.log('Client disconnected:', clientId);
+    
+    if (roomId && rooms.has(roomId)) {
+      rooms.get(roomId).delete(ws);
+      
+      // Notify others in the room
+      rooms.get(roomId).forEach((client) => {
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify({
+            type: 'user_left',
+            clientId: clientId
+          }));
+        }
+      });
+      
+      // Clean up empty rooms
+      if (rooms.get(roomId).size === 0) {
+        rooms.delete(roomId);
+      }
+    }
+    
+    connections.delete(ws);
+  });
+
+  ws.on('error', (error) => {
+    console.error('WebSocket error:', error);
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+  console.log(`Signaling server running on port ${PORT}`);
+  console.log(`WebSocket URL: ws://localhost:${PORT}`);
+});
+
+// Graceful shutdown
+process.on('SIGINT', () => {
+  console.log('Shutting down server...');
+  server.close(() => {
+    console.log('Server closed');
+    process.exit(0);
+  });
+});
+
+================================================================================
+SUMMARY OF CRITICAL ISSUES
+================================================================================
+
+1. **MOST CRITICAL: No STUN Servers**
+   - WebRTC config has 'iceServers': [] (empty array)
+   - This prevents connections across different networks
+   - Only works if both phones are on the same local network
+
+2. **Platform-Specific Code**
+   - iOS uses mDNS/UDP (Bonjour)
+   - Android uses Bluetooth Low Energy
+   - Different connection flows make debugging difficult
+
+3. **Complex Signaling**
+   - Multiple transport mechanisms that may conflict
+   - Complex chunking for BLE messages
+   - No fallback mechanisms
+
+4. **Placeholder Implementations**
+   - MultipeerTransport is not actually implemented
+   - BluetoothTransport has incomplete integration
+
+5. **Permission Issues**
+   - Local network access problems on macOS
+   - No proper error handling for permission denials
+
+6. **Missing Error Handling**
+   - Many potential failure points not properly handled
+   - No graceful degradation
+
+THE MAIN REASON PHONES AREN'T CONNECTING:
+=========================================
+The WebRTC connection cannot be established because there are no STUN servers configured.
+The current configuration 'iceServers': [] means WebRTC can only use host candidates,
+which only work when both devices are on the same local network. Without STUN servers,
+the phones cannot discover each other's public IP addresses and establish a connection.
+
+IMMEDIATE FIX REQUIRED:
+======================
+Add STUN servers to the WebRTC configuration in main.dart:
+
+```dart
+final config = {
+  'iceServers': [
+    {'urls': 'stun:stun.l.google.com:19302'},
+    {'urls': 'stun:stun1.l.google.com:19302'},
+  ],
+  'iceTransportPolicy': 'all',
+  'bundlePolicy': 'max-bundle',
+  'rtcpMuxPolicy': 'require',
+  'sdpSemantics': 'unified-plan',
+};
+```
+
+This single change would likely resolve the connection issues.
