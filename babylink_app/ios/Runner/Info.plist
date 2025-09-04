@@ -27,11 +27,21 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Camera is used for baby monitoring</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Used for connecting baby and parent devices over Wi-Fi</string>
+	<string>BabyLink needs camera to stream video.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Microphone is used for audio monitoring</string>
+	<string>BabyLink needs microphone to stream audio.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>BabyLink uses Bluetooth to securely pair devices before streaming.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>BabyLink uses Bluetooth to discover and connect with the other phone.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Location access is required for Bluetooth discovery on iOS.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>BabyLink discovers and connects to your other phone on the local network.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_babylink._udp</string>
+	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
