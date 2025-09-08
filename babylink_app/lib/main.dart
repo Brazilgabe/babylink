@@ -467,9 +467,7 @@ class _PeerDiscoveryScreenState extends State<PeerDiscoveryScreen> with WidgetsB
         // Handle incoming data if needed
       });
 
-      // Simulate peer discovery for now - in real implementation,
-      // this would come from the mDNS discovery events
-      _simulatePeerDiscovery();
+      // Real peer discovery will come from transport.peers$ stream
 
     } catch (e) {
       print('Discovery error: $e');
@@ -482,21 +480,6 @@ class _PeerDiscoveryScreenState extends State<PeerDiscoveryScreen> with WidgetsB
     }
   }
 
-  void _simulatePeerDiscovery() {
-    // Simulate finding a peer after a short delay
-    Timer(Duration(seconds: 2), () {
-      if (mounted) {
-        setState(() {
-          _discoveredPeers.add(DiscoveredPeer(
-            name: 'babylink-${DateTime.now().millisecondsSinceEpoch % 10000}',
-            host: 'babylink.local',
-            port: 43210,
-          ));
-          _isScanning = false;
-        });
-      }
-    });
-  }
 
   Future<void> _connectTo(DiscoveredPeer peer) async {
     if (mounted) {
@@ -519,9 +502,9 @@ class _PeerDiscoveryScreenState extends State<PeerDiscoveryScreen> with WidgetsB
       return;
     }
 
-    try {
-      await _transport!.selectPeer(peer);
-    } catch (e) {
+    // SELECT PEER using resolved IPv4
+    final selected = await _transport!.selectPeer(peer);
+    if (!selected) {
       if (mounted) {
         setState(() {
           _connectionStatus = 'Could not resolve device on Wi-Fi. Ensure both phones share the same network.';
@@ -613,69 +596,76 @@ class _PeerDiscoveryScreenState extends State<PeerDiscoveryScreen> with WidgetsB
           
           // Device list
           Expanded(
-            child: _discoveredPeers.isEmpty
-                ? Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                          _isScanning ? Icons.search : Icons.devices_other,
-                          size: 64,
-                          color: Colors.grey[400],
-                        ),
-                        SizedBox(height: 16),
-                        Text(
-                          _isScanning
-                              ? 'Looking for nearby devices...'
-                              : 'No devices found',
-                          style: TextStyle(
-                            color: Colors.grey[600],
-                            fontSize: 16,
-                          ),
-                        ),
-                        if (_isScanning) ...[
-                          SizedBox(height: 16),
-                          CircularProgressIndicator(),
-                        ],
-                      ],
-                    ),
-                  )
-                : ListView.builder(
-                    padding: EdgeInsets.all(16),
-                    itemCount: _discoveredPeers.length,
-                    itemBuilder: (context, index) {
-                      final peer = _discoveredPeers[index];
-                      return Card(
-                        margin: EdgeInsets.only(bottom: 12),
-                        elevation: 2,
-                        child: ListTile(
-                          leading: CircleAvatar(
-                            backgroundColor: Colors.pink[100],
-                            child: Icon(
-                              Icons.phone_iphone,
-                              color: Colors.pink,
+            child: StreamBuilder<List<DiscoveredPeer>>(
+              stream: _transport?.peers$,
+              initialData: const [],
+              builder: (context, snap) {
+                final peers = snap.data ?? const [];
+                return peers.isEmpty
+                    ? Center(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              _isScanning ? Icons.search : Icons.devices_other,
+                              size: 64,
+                              color: Colors.grey[400],
                             ),
-                          ),
-                          title: Text(
-                            peer.name,
-                            style: TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                          subtitle: Text(
-                            'Tap to connect',
-                            style: TextStyle(color: Colors.grey[600]),
-                          ),
-                          trailing: ElevatedButton(
-                            style: ElevatedButton.styleFrom(
-                              backgroundColor: Colors.pink,
-                              foregroundColor: Colors.white,
+                            SizedBox(height: 16),
+                            Text(
+                              _isScanning
+                                  ? 'Looking for nearby devices...'
+                                  : 'No devices found',
+                              style: TextStyle(
+                                color: Colors.grey[600],
+                                fontSize: 16,
+                              ),
                             ),
-                            onPressed: _isConnecting ? null : () => _connectTo(peer),
-                            child: _isConnecting ? CircularProgressIndicator() : Text('Connect'),
-                          ),
+                            if (_isScanning) ...[
+                              SizedBox(height: 16),
+                              CircularProgressIndicator(),
+                            ],
+                          ],
                         ),
+                      )
+                    : ListView.builder(
+                        padding: EdgeInsets.all(16),
+                        itemCount: peers.length,
+                        itemBuilder: (context, index) {
+                          final peer = peers[index];
+                          return Card(
+                            margin: EdgeInsets.only(bottom: 12),
+                            elevation: 2,
+                            child: ListTile(
+                              leading: CircleAvatar(
+                                backgroundColor: Colors.pink[100],
+                                child: Icon(
+                                  Icons.phone_iphone,
+                                  color: Colors.pink,
+                                ),
+                              ),
+                              title: Text(
+                                peer.name,
+                                style: TextStyle(fontWeight: FontWeight.bold),
+                              ),
+                              subtitle: Text(
+                                'Tap to connect',
+                                style: TextStyle(color: Colors.grey[600]),
+                              ),
+                              trailing: ElevatedButton(
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: Colors.pink,
+                                  foregroundColor: Colors.white,
+                                ),
+                                onPressed: _isConnecting ? null : () => _connectTo(peer),
+                                child: _isConnecting ? CircularProgressIndicator() : Text('Connect'),
+                              ),
+                            ),
+                          );
+                        },
                       );
-                    },
-                  ),
+              },
+            ),
           ),
         ],
       ),

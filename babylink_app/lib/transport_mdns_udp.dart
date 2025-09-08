@@ -37,17 +37,48 @@ Future<InternetAddress?> _addressFromBonsoir(dynamic service) async {
   return null;
 }
 
+// ADD: prefer IPv4 string from a list of addresses (String or InternetAddress)
+String? _pickIpv4Address(dynamic addresses) {
+  if (addresses == null) return null;
+  final list = addresses is List ? List.from(addresses) : <dynamic>[];
+  for (final a in list) {
+    final s = a is InternetAddress ? a.address : a?.toString();
+    final parsed = InternetAddress.tryParse(s ?? '');
+    if (parsed != null && parsed.type == InternetAddressType.IPv4) return parsed.address;
+  }
+  // fallback to first item as string
+  if (list.isNotEmpty) return list.first.toString();
+  return null;
+}
+
+// ADD: Get device name for service advertising
+Future<String> _getDeviceName() async {
+  try {
+    final hostname = Platform.localHostname;
+    // Clean up device name for mDNS (remove spaces, special chars)
+    final cleanName = hostname
+        .replaceAll(RegExp(r'[^a-zA-Z0-9\-]'), '-')
+        .replaceAll(RegExp(r'-+'), '-')
+        .toLowerCase();
+    return cleanName.isNotEmpty ? cleanName : 'babylink-device';
+  } catch (_) {
+    return 'babylink-device';
+  }
+}
+
 // ADD: DiscoveredPeer class for peer selection
 class DiscoveredPeer {
   final String name;
   final String host;
+  final String? ip;    // resolved IPv4 for direct use
   final int port;
-  final dynamic service;
+  final Object? service;
   
   DiscoveredPeer({
     required this.name,
     required this.host,
     required this.port,
+    this.ip,
     this.service,
   });
 }
@@ -88,16 +119,36 @@ class MdnsUdpTransport implements SignalingTransport {
 
   bool get _hasRemote => _remoteAddress != null && _remotePort != null;
 
+  // Live peers state exposed to UI
+  final _peersCtrl = StreamController<List<DiscoveredPeer>>.broadcast();
+  final Map<String, DiscoveredPeer> _peers = {}; // key by service name
+
+  Stream<List<DiscoveredPeer>> get peers$ => _peersCtrl.stream;
+
+  // Your UDP listen port (use the one you already bind). Keep existing value if you have one.
+  final int _listenPort = 43210; // keep current if already defined
+
   // ADD: selectPeer method for manual peer selection
-  Future<void> selectPeer(DiscoveredPeer peer) async {
+  Future<bool> selectPeer(DiscoveredPeer peer) async {
     try {
-      final fromBonsoir = await _addressFromBonsoir(peer.service);
-      _remoteAddress = fromBonsoir ?? await _resolveAddress(peer.host);
-      _remotePort = peer.port; // keep existing logic
+      if (peer.ip != null) {
+        _remoteAddress = InternetAddress(peer.ip!);
+      } else {
+        // fallback: from service addresses or DNS lookup
+        final svc = peer.service;
+        String? ip = _pickIpv4Address((svc as dynamic?)?.addresses);
+        if (ip == null) {
+          final addr = await _resolveAddress(peer.host);
+          ip = addr.address;
+        }
+        _remoteAddress = InternetAddress(ip);
+      }
+      _remotePort = peer.port;
       print('[MdnsUdpTransport] Selected peer ${peer.name} -> ${_remoteAddress?.address}:${_remotePort}');
+      return true;
     } catch (e) {
       print('[MdnsUdpTransport] Resolution failed for ${peer.host}: $e');
-      rethrow;
+      return false; // do not rethrow, let UI handle gracefully
     }
   }
 
@@ -109,11 +160,12 @@ class MdnsUdpTransport implements SignalingTransport {
     _log('UDP bound on port $port');
 
     // 2) Advertise ourselves on Bonjour.
+    final deviceName = await _getDeviceName();
     final me = BonsoirService(
-      name: '$serviceNamePrefix-$peerId',
+      name: '$serviceNamePrefix-$deviceName',
       type: serviceType,
       port: port,
-      attributes: {'peerId': peerId},
+      attributes: {'peerId': peerId, 'deviceName': deviceName},
     );
     _broadcast = BonsoirBroadcast(service: me);
     await _broadcast!.initialize();
@@ -141,6 +193,18 @@ class MdnsUdpTransport implements SignalingTransport {
         _log('Found peer: ${s.name} (attrs: ${s.attributes})');
         // v6 requires passing the resolver.
         await s.resolve(_discovery!.serviceResolver);
+        
+        // ADD: Add to peers list for UI
+        final key = s.name;
+        final displayName = s.attributes?['deviceName'] ?? s.name.replaceFirst('$serviceNamePrefix-', '');
+        _peers[key] = DiscoveredPeer(
+          name: displayName,
+          host: s.host ?? s.name,
+          ip: s.host, // Use host directly for now
+          port: s.port ?? _listenPort,
+          service: s,
+        );
+        _peersCtrl.add(_peers.values.toList());
       }
 
       if (event is BonsoirDiscoveryServiceResolvedEvent) {
@@ -168,6 +232,20 @@ class MdnsUdpTransport implements SignalingTransport {
             _remotePort = s.port;
             _log('Resolved ${s.name} -> $_remoteAddress:$_remotePort');
 
+            // ADD: Update peer with resolved IP
+            final key = s.name;
+            if (_peers.containsKey(key)) {
+              final displayName = s.attributes?['deviceName'] ?? s.name.replaceFirst('$serviceNamePrefix-', '');
+              _peers[key] = DiscoveredPeer(
+                name: displayName,
+                host: s.host ?? s.name,
+                ip: chosen.address, // Use resolved IP
+                port: s.port,
+                service: s,
+              );
+              _peersCtrl.add(_peers.values.toList());
+            }
+
             // Drain any queued messages now that we know the peer.
             for (final pkt in _pending) {
               _socket?.send(pkt, _remoteAddress!, _remotePort!);
@@ -192,6 +270,10 @@ class MdnsUdpTransport implements SignalingTransport {
           _remoteAddress = null;
           _remotePort = null;
         }
+        
+        // ADD: Remove from peers list
+        _peers.remove(s.name);
+        _peersCtrl.add(_peers.values.toList());
       }
     });
 
@@ -228,6 +310,72 @@ class MdnsUdpTransport implements SignalingTransport {
     await _broadcast?.stop();
     _socket?.close();
     await _incoming.close();
+    await stopMdns();
+  }
+
+  // ADD: call this once during app init
+  Future<void> startMdns() async {
+    // Advertise self
+    final myServiceName = 'babylink-${DateTime.now().millisecondsSinceEpoch}';
+    _broadcast = BonsoirBroadcast(
+      service: BonsoirService(
+        name: myServiceName,
+        type: '_babylink._udp',
+        port: _listenPort,
+      ),
+    );
+    await _broadcast!.initialize();
+    await _broadcast!.start();
+
+    // Discover others
+    _discovery = BonsoirDiscovery(type: '_babylink._udp');
+    await _discovery!.initialize();
+    await _discovery!.start();
+
+    _discovery!.eventStream!.listen((event) async {
+      try {
+        if (event is BonsoirDiscoveryServiceFoundEvent) {
+          // Resolve to get addresses
+          await event.service!.resolve(_discovery!.serviceResolver);
+        } else if (event is BonsoirDiscoveryServiceResolvedEvent) {
+          final res = event.service!;
+          // Ignore our own broadcast by name
+          if (res.name == myServiceName) return;
+
+          final ip = res.host;
+          if (ip == null) return;
+
+          final key = res.name;
+          _peers[key] = DiscoveredPeer(
+            name: res.name,
+            host: res.host ?? res.name,
+            // ADD: store the resolved IPv4 directly for selection
+            ip: ip,
+            port: res.port,
+            service: res,
+          );
+          _peersCtrl.add(_peers.values.toList());
+        } else if (event is BonsoirDiscoveryServiceLostEvent) {
+          final lost = event.service;
+          if (lost != null) {
+            _peers.remove(lost.name);
+            _peersCtrl.add(_peers.values.toList());
+          }
+        }
+      } catch (e) {
+        // Keep discovery resilient
+        print('[MdnsUdpTransport] discovery error: $e');
+      }
+    });
+  }
+
+  Future<void> stopMdns() async {
+    await _discovery?.stop();
+    await _broadcast?.stop();
+    _discovery = null;
+    _broadcast = null;
+    _peers.clear();
+    _peersCtrl.add(const []);
   }
 
   void _log(String msg) => print('📡 [MdnsUdp] $msg');
