@@ -6,6 +6,52 @@ import 'dart:math';
 import 'package:bonsoir/bonsoir.dart';
 import 'signaling_transport.dart';
 
+// ADD: hostname → IP resolver, prefer IPv4
+Future<InternetAddress> _resolveAddress(String hostOrIp) async {
+  final parsed = InternetAddress.tryParse(hostOrIp);
+  if (parsed != null) return parsed;
+
+  final list = await InternetAddress.lookup(hostOrIp);
+  if (list.isEmpty) {
+    throw Exception('Could not resolve $hostOrIp');
+  }
+  final ipv4 = list.firstWhere(
+    (a) => a.type == InternetAddressType.IPv4,
+    orElse: () => list.first,
+  );
+  return ipv4;
+}
+
+// ADD: try to get an address directly from Bonsoir, prefer IPv4
+Future<InternetAddress?> _addressFromBonsoir(dynamic service) async {
+  try {
+    final addrs = (service?.addresses as List<InternetAddress>?) ?? const [];
+    if (addrs.isNotEmpty) {
+      final ipv4 = addrs.firstWhere(
+        (a) => a.type == InternetAddressType.IPv4,
+        orElse: () => addrs.first,
+      );
+      return ipv4;
+    }
+  } catch (_) {}
+  return null;
+}
+
+// ADD: DiscoveredPeer class for peer selection
+class DiscoveredPeer {
+  final String name;
+  final String host;
+  final int port;
+  final dynamic service;
+  
+  DiscoveredPeer({
+    required this.name,
+    required this.host,
+    required this.port,
+    this.service,
+  });
+}
+
 /// Pure local-network signaling over Bonjour (mDNS) + UDP unicast.
 /// No servers. Phones discover each other by Bonjour and exchange JSON
 /// messages delimited by [kEndMarker] over UDP.
@@ -34,13 +80,26 @@ class MdnsUdpTransport implements SignalingTransport {
   StreamSubscription<BonsoirDiscoveryEvent>? _sub;
 
   RawDatagramSocket? _socket;
-  InternetAddress? _remoteAddr;
+  InternetAddress? _remoteAddress;
   int? _remotePort;
 
   /// Queue bytes until we know where to send them.
   final List<List<int>> _pending = [];
 
-  bool get _hasRemote => _remoteAddr != null && _remotePort != null;
+  bool get _hasRemote => _remoteAddress != null && _remotePort != null;
+
+  // ADD: selectPeer method for manual peer selection
+  Future<void> selectPeer(DiscoveredPeer peer) async {
+    try {
+      final fromBonsoir = await _addressFromBonsoir(peer.service);
+      _remoteAddress = fromBonsoir ?? await _resolveAddress(peer.host);
+      _remotePort = peer.port; // keep existing logic
+      print('[MdnsUdpTransport] Selected peer ${peer.name} -> ${_remoteAddress?.address}:${_remotePort}');
+    } catch (e) {
+      print('[MdnsUdpTransport] Resolution failed for ${peer.host}: $e');
+      rethrow;
+    }
+  }
 
   @override
   Future<void> start() async {
@@ -105,19 +164,19 @@ class MdnsUdpTransport implements SignalingTransport {
             }
           }
           if (chosen != null && s.port != null) {
-            _remoteAddr = chosen;
+            _remoteAddress = chosen;
             _remotePort = s.port;
-            _log('Resolved ${s.name} -> $_remoteAddr:$_remotePort');
+            _log('Resolved ${s.name} -> $_remoteAddress:$_remotePort');
 
             // Drain any queued messages now that we know the peer.
             for (final pkt in _pending) {
-              _socket?.send(pkt, _remoteAddr!, _remotePort!);
+              _socket?.send(pkt, _remoteAddress!, _remotePort!);
             }
             _pending.clear();
 
             // Send a READY with the kEndMarker so the other side accepts it.
             final ready = utf8.encode('{"type":"ready"}$kEndMarker');
-            _socket?.send(ready, _remoteAddr!, _remotePort!);
+            _socket?.send(ready, _remoteAddress!, _remotePort!);
             _log('Sent READY');
           }
         } catch (e) {
@@ -128,9 +187,9 @@ class MdnsUdpTransport implements SignalingTransport {
       if (event is BonsoirDiscoveryServiceLostEvent) {
         final s = event.service;
         if (s == null) return;
-        if (s.host == _remoteAddr?.address && s.port == _remotePort) {
+        if (s.host == _remoteAddress?.address && s.port == _remotePort) {
           _log('Peer lost: ${s.name}');
-          _remoteAddr = null;
+          _remoteAddress = null;
           _remotePort = null;
         }
       }
@@ -146,7 +205,7 @@ class MdnsUdpTransport implements SignalingTransport {
     if (d == null) return;
 
     // Remember return path if we don't already have one.
-    _remoteAddr ??= d.address;
+    _remoteAddress ??= d.address;
     _remotePort ??= d.port;
     _incoming.add(d.data);
   }
@@ -154,7 +213,7 @@ class MdnsUdpTransport implements SignalingTransport {
   @override
   Future<void> send(List<int> bytes) async {
     if (_hasRemote) {
-      _socket?.send(bytes, _remoteAddr!, _remotePort!);
+      _socket?.send(bytes, _remoteAddress!, _remotePort!);
     } else {
       // Queue until resolved; StreamingScreen will send READY early and it will go out later.
       _pending.add(bytes);

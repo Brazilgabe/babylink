@@ -8,6 +8,25 @@ import 'dart:io' show Platform;
 import 'signaling_transport.dart';
 import 'transport_mdns_udp.dart';
 
+// ADD: small helpers to check and request camera/mic
+Future<bool> _bothAVGranted() async {
+  final cam = await Permission.camera.status;
+  final mic = await Permission.microphone.status;
+  return cam.isGranted && mic.isGranted;
+}
+
+Future<bool> ensureAVPermissions() async {
+  if (await _bothAVGranted()) return true;
+  final results = await [Permission.camera, Permission.microphone].request();
+  final camOk = results[Permission.camera]?.isGranted == true;
+  final micOk = results[Permission.microphone]?.isGranted == true;
+  if (camOk && micOk) return true;
+
+  // If user previously denied, iOS returns denied again. Offer Settings once.
+  await openAppSettings();
+  return false;
+}
+
 
 void main() => runApp(BabyLinkApp());
 
@@ -230,60 +249,7 @@ class _DeviceDiscoveryScreenState extends State<DeviceDiscoveryScreen> {
   @override
   Widget build(BuildContext context) {
     if (Platform.isIOS) {
-      return Scaffold(
-        appBar: AppBar(
-          title: const Text('BabyLink - Wi-Fi Pairing'),
-          backgroundColor: Colors.pink,
-          foregroundColor: Colors.white,
-          elevation: 0,
-        ),
-        body: Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text(
-                  'Both phones must be on the same Wi-Fi.\nChoose your role to start.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(fontSize: 16),
-                ),
-              ),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  padding: EdgeInsets.symmetric(horizontal: 40, vertical: 15),
-                  backgroundColor: Colors.pink,
-                  foregroundColor: Colors.white,
-                ),
-                onPressed: () {
-                  Navigator.of(context).pushReplacement(
-                    MaterialPageRoute(
-                      builder: (_) => StreamingScreen(isCaller: true), // Parent (caller)
-                    ),
-                  );
-                },
-                child: const Text('Parent', style: TextStyle(fontSize: 18)),
-              ),
-              const SizedBox(height: 12),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  padding: EdgeInsets.symmetric(horizontal: 40, vertical: 15),
-                  backgroundColor: Colors.pink,
-                  foregroundColor: Colors.white,
-                ),
-                onPressed: () {
-                  Navigator.of(context).pushReplacement(
-                    MaterialPageRoute(
-                      builder: (_) => StreamingScreen(isCaller: false), // Baby (callee)
-                    ),
-                  );
-                },
-                child: const Text('Baby', style: TextStyle(fontSize: 18)),
-              ),
-            ],
-          ),
-        ),
-      );
+      return PeerDiscoveryScreen();
     }
 
     // Android path keeps your existing BLE discovery UI:
@@ -444,11 +410,285 @@ class _DeviceDiscoveryScreenState extends State<DeviceDiscoveryScreen> {
   }
 }
 
+class PeerDiscoveryScreen extends StatefulWidget {
+  @override
+  _PeerDiscoveryScreenState createState() => _PeerDiscoveryScreenState();
+}
+
+class _PeerDiscoveryScreenState extends State<PeerDiscoveryScreen> with WidgetsBindingObserver {
+  List<DiscoveredPeer> _discoveredPeers = [];
+  bool _isScanning = false;
+  String _connectionStatus = 'Ready';
+  bool _isConnecting = false;
+  MdnsUdpTransport? _transport;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _refreshPermissionsBanner();
+    _startDiscovery();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _transport?.stop();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshPermissionsBanner();
+    }
+  }
+
+  Future<void> _refreshPermissionsBanner() async {
+    final ok = await _bothAVGranted();
+    if (!mounted) return;
+    setState(() {
+      _connectionStatus = ok ? 'Ready' : 'Camera/microphone permission required.';
+    });
+  }
+
+  Future<void> _startDiscovery() async {
+    setState(() {
+      _isScanning = true;
+      _discoveredPeers.clear();
+    });
+
+    try {
+      _transport = MdnsUdpTransport();
+      await _transport!.start();
+      
+      // Listen for discovered peers
+      _transport!.onBytes.listen((data) {
+        // Handle incoming data if needed
+      });
+
+      // Simulate peer discovery for now - in real implementation,
+      // this would come from the mDNS discovery events
+      _simulatePeerDiscovery();
+
+    } catch (e) {
+      print('Discovery error: $e');
+      if (mounted) {
+        setState(() {
+          _isScanning = false;
+          _connectionStatus = 'Discovery failed: $e';
+        });
+      }
+    }
+  }
+
+  void _simulatePeerDiscovery() {
+    // Simulate finding a peer after a short delay
+    Timer(Duration(seconds: 2), () {
+      if (mounted) {
+        setState(() {
+          _discoveredPeers.add(DiscoveredPeer(
+            name: 'babylink-${DateTime.now().millisecondsSinceEpoch % 10000}',
+            host: 'babylink.local',
+            port: 43210,
+          ));
+          _isScanning = false;
+        });
+      }
+    });
+  }
+
+  Future<void> _connectTo(DiscoveredPeer peer) async {
+    if (mounted) {
+      setState(() {
+        _isConnecting = true;
+        _connectionStatus = 'Getting camera and microphone access...';
+      });
+    }
+
+    print('[Perm] before request cam=${await Permission.camera.status} mic=${await Permission.microphone.status}');
+    final ok = await ensureAVPermissions();
+    print('[Perm] after request cam=${await Permission.camera.status} mic=${await Permission.microphone.status}');
+    if (!ok) {
+      if (mounted) {
+        setState(() {
+          _connectionStatus = 'Camera/microphone permission denied. Enable in Settings and try again.';
+          _isConnecting = false;
+        });
+      }
+      return;
+    }
+
+    try {
+      await _transport!.selectPeer(peer);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _connectionStatus = 'Could not resolve device on Wi-Fi. Ensure both phones share the same network.';
+          _isConnecting = false;
+        });
+      }
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _connectionStatus = 'Connected to ${peer.name}';
+      });
+    }
+
+    // Show role selection
+    _showRoleSelectionDialog(peer);
+  }
+
+  void _showRoleSelectionDialog(DiscoveredPeer peer) {
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          title: Text('Choose Your Role'),
+          content: Text('Are you the parent or the baby?'),
+          actions: [
+            TextButton(
+              onPressed: () {
+                Navigator.of(context).pop(); // Close dialog
+                Navigator.of(context).pushReplacement(
+                  MaterialPageRoute(
+                    builder: (context) => StreamingScreen(
+                      isCaller: true, // Parent (caller)
+                      transport: _transport,
+                    ),
+                  ),
+                );
+              },
+              child: Text('Parent'),
+            ),
+            TextButton(
+              onPressed: () {
+                Navigator.of(context).pop(); // Close dialog
+                Navigator.of(context).pushReplacement(
+                  MaterialPageRoute(
+                    builder: (context) => StreamingScreen(
+                      isCaller: false, // Baby (callee)
+                      transport: _transport,
+                    ),
+                  ),
+                );
+              },
+              child: Text('Baby'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('BabyLink - Wi-Fi Pairing'),
+        backgroundColor: Colors.pink,
+        foregroundColor: Colors.white,
+        elevation: 0,
+      ),
+      body: Column(
+        children: [
+          // Status banner
+          Container(
+            width: double.infinity,
+            padding: EdgeInsets.all(16),
+            color: _connectionStatus.contains('Ready') ? Colors.green : Colors.orange,
+            child: Text(
+              _connectionStatus,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ),
+          
+          // Device list
+          Expanded(
+            child: _discoveredPeers.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(
+                          _isScanning ? Icons.search : Icons.devices_other,
+                          size: 64,
+                          color: Colors.grey[400],
+                        ),
+                        SizedBox(height: 16),
+                        Text(
+                          _isScanning
+                              ? 'Looking for nearby devices...'
+                              : 'No devices found',
+                          style: TextStyle(
+                            color: Colors.grey[600],
+                            fontSize: 16,
+                          ),
+                        ),
+                        if (_isScanning) ...[
+                          SizedBox(height: 16),
+                          CircularProgressIndicator(),
+                        ],
+                      ],
+                    ),
+                  )
+                : ListView.builder(
+                    padding: EdgeInsets.all(16),
+                    itemCount: _discoveredPeers.length,
+                    itemBuilder: (context, index) {
+                      final peer = _discoveredPeers[index];
+                      return Card(
+                        margin: EdgeInsets.only(bottom: 12),
+                        elevation: 2,
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: Colors.pink[100],
+                            child: Icon(
+                              Icons.phone_iphone,
+                              color: Colors.pink,
+                            ),
+                          ),
+                          title: Text(
+                            peer.name,
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                          subtitle: Text(
+                            'Tap to connect',
+                            style: TextStyle(color: Colors.grey[600]),
+                          ),
+                          trailing: ElevatedButton(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.pink,
+                              foregroundColor: Colors.white,
+                            ),
+                            onPressed: _isConnecting ? null : () => _connectTo(peer),
+                            child: _isConnecting ? CircularProgressIndicator() : Text('Connect'),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class StreamingScreen extends StatefulWidget {
   final bool isCaller;
   final BluetoothDevice? bluetoothDevice;
+  final MdnsUdpTransport? transport;
   
-  StreamingScreen({required this.isCaller, this.bluetoothDevice});
+  StreamingScreen({required this.isCaller, this.bluetoothDevice, this.transport});
 
   @override
   _StreamingScreenState createState() => _StreamingScreenState();
@@ -478,6 +718,7 @@ class _StreamingScreenState extends State<StreamingScreen> {
     super.initState();
     _isCaller = widget.isCaller;
     _connectedDevice = widget.bluetoothDevice;
+    _transport = widget.transport;
     _testEndMarker(); // Test END_MARKER encoding/decoding
     _initializeConnection();
     
@@ -844,9 +1085,14 @@ if (!ok) {
 
   Future<void> _setupMdnsUdpSignaling() async {
     setState(() => _connectionStatus = 'Setting up local network signaling...');
-    _transport = MdnsUdpTransport();
-    await _transport!.start();
-    print('📡 mDNS/UDP transport started');
+    
+    if (_transport == null) {
+      _transport = MdnsUdpTransport();
+      await _transport!.start();
+      print('📡 mDNS/UDP transport started');
+    } else {
+      print('📡 Using existing mDNS/UDP transport');
+    }
 
     _transport!.onBytes.listen((value) {
       print('📥 Received LAN data: ${value.length} bytes');
